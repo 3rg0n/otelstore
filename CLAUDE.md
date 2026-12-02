@@ -73,6 +73,24 @@ middleware, the retention sweeper goroutine, and graceful shutdown.
   Retention is two independent mechanisms: `DeleteBefore` (age-based, driven
   by `-retention`) and `EnforceMaxSize`/`DBSize` (size-based FIFO eviction,
   driven by `-max-size`) — both run from the same sweeper goroutine in `main.go`.
+  Connection pragmas (`busy_timeout`, WAL, `synchronous`) live in the
+  `connPragmas` DSN suffix so the driver applies them to *every* pooled
+  connection — setting them with `db.Exec` reached only one, and concurrent
+  ingest then failed with `SQLITE_BUSY`. `auto_vacuum` is deliberately *not* in
+  it: setting it is a write transaction, so every new connection (even a reader)
+  would queue behind writers; `bootstrapFile` sets it once, before WAL, on a
+  throwaway connection. `dsnFor` appends the suffix only after `validateDBPath`
+  (which checks raw *and* cleaned path), so the operator still can't supply URI
+  parameters. The WAL `TRUNCATE` checkpoint runs with `busy_timeout=0`
+  (`truncateWAL`): with the busy handler it held the write lock waiting on
+  readers and stalled ingest for 5 s.
+  `DBSize` is *in-use* bytes, `(page_count - freelist_count) * page_size`:
+  `page_count` alone never drops after a `DELETE`, and when `DBSize` used it,
+  `EnforceMaxSize` deleted every row once the cap was crossed. New files use
+  incremental auto-vacuum and retention calls `reclaim` (vacuum, then truncate
+  the WAL) so they actually shrink.
+  Every query is index-served without a temp sort, which
+  `retention_test.go`'s `EXPLAIN QUERY PLAN` test enforces; add new queries to it.
   Two constraints in `Open` that look incidental but aren't: `validateDBPath`
   rejects SQLite URI-form paths (`file:...?_pragma=...` would let a launch config
   reconfigure the engine through what's documented as a filename), and a

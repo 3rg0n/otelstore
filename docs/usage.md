@@ -125,11 +125,19 @@ store, and they can be combined:
 
 - **Age** — `-retention <duration>` deletes spans, logs, and metrics older than
   the window (e.g. `-retention 4320h` keeps 180 days).
-- **Size** — `-max-size <bytes>` evicts the oldest rows once the database file
-  exceeds the cap, until it's back under.
+- **Size** — `-max-size <bytes>` evicts the oldest rows once the data in the
+  database exceeds the cap, until it's back under. Size means pages in use, not
+  the raw file length: the WAL file (`telemetry.db-wal`) is not counted, and it
+  is normally a few MB.
 
 A single background sweeper applies whichever limits are set. Suitable for a
 long-running local daemon so the SQLite file stays bounded.
+
+Database files created by this version shrink after retention deletes rows
+(SQLite incremental auto-vacuum). A file created by an older version keeps its
+size but reuses the freed space, so it stops growing. To convert it so it can
+shrink, stop otelstore and run `VACUUM` once with any SQLite client, after
+`PRAGMA auto_vacuum = INCREMENTAL;`.
 
 ## Redacting sensitive attributes
 
@@ -169,6 +177,61 @@ gen_ai.prompt*`.
 
 Redaction only covers attribute *values*. A secret pasted into a span name, a log
 body, or an event name is still stored — keep those out at the emitter.
+
+## Ad-hoc analytics with DuckDB
+
+otelstore answers fixed queries; it has no query language of its own and won't
+embed one (DuckDB needs CGO, which would end the single static binary). For
+aggregations, ad-hoc SQL, or Parquet export, point [DuckDB](https://duckdb.org)
+at the database file with its `sqlite` extension. This works **while otelstore is
+running**: DuckDB reads through SQLite's WAL, so it sees rows that haven't been
+checkpointed yet.
+
+```sql
+-- duckdb   (the first ATTACH downloads the sqlite extension; needs network once)
+ATTACH 'telemetry.db' AS otel (TYPE sqlite, READ_ONLY);
+
+-- token usage by model
+SELECT attributes->>'$."gen_ai.request.model"'                        AS model,
+       count(*)                                                     AS calls,
+       sum((attributes->>'$."gen_ai.usage.input_tokens"')::BIGINT)  AS input_tokens,
+       sum((attributes->>'$."gen_ai.usage.output_tokens"')::BIGINT) AS output_tokens
+FROM otel.spans
+GROUP BY ALL
+ORDER BY input_tokens DESC;
+
+-- timestamps and durations (start_ns/end_ns are Unix nanoseconds)
+SELECT run_id, job_id, name,
+       make_timestamp_ns(start_ns)  AS started,
+       (end_ns - start_ns) / 1e6    AS duration_ms
+FROM otel.spans
+ORDER BY start_ns DESC
+LIMIT 20;
+
+-- export to Parquet for Polars, pandas, Spark, Grafana's DuckDB datasource, ...
+COPY (SELECT *, make_timestamp_ns(start_ns) AS start_ts FROM otel.spans)
+  TO 'spans.parquet' (FORMAT parquet);
+```
+
+One-shot from a shell: `duckdb -c "ATTACH 'telemetry.db' AS otel (TYPE sqlite, READ_ONLY); SELECT count(*) FROM otel.spans;"`.
+
+- **Always attach `READ_ONLY`.** A writable attach lets a DuckDB write
+  transaction take SQLite's write lock; otelstore waits 5 s and then rejects the
+  ingest batch (HTTP 500; the server logs `database is locked`), and the client
+  may drop it. Read-only attaches never block ingest.
+- **Quote attribute keys.** They contain dots, so the JSON path must quote them:
+  `'$."gen_ai.request.model"'`. Unquoted, `'$.gen_ai.request.model'` returns
+  `NULL` without an error.
+- **New rows appear on the next query.** No re-attach is needed. Inside an
+  explicit `BEGIN … COMMIT` DuckDB sees one snapshot. A long-open transaction
+  also stops otelstore from truncating its WAL after retention, so keep them short.
+- **The file has no bearer-token check.** `-auth-token` protects the network
+  endpoints, not `telemetry.db`; whoever can read the file can read all stored
+  telemetry, which is redacted only if `-redact-attrs` was set at ingest time.
+  File-system permissions are the control.
+
+Tested with DuckDB v2.0.1 against a live otelstore on Windows (forward- and
+back-slash paths both work).
 
 ## Metrics support notes
 

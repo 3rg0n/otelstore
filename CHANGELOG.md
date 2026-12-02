@@ -6,6 +6,76 @@ semantic versioning once released.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`-max-size` evicted the entire database instead of trimming it.**
+  `store.DBSize` measured `page_count * page_size`, the file's high-water mark,
+  which a `DELETE` never lowers (freed pages go on SQLite's freelist). Once the
+  database crossed the cap, `EnforceMaxSize` could not see its own progress and
+  kept deleting until every table was empty. `DBSize` now reports in-use bytes,
+  `(page_count - freelist_count) * page_size`, so eviction stops as soon as the
+  data is under the cap. Regression test: a 70% cap on 20,000 spans used to
+  delete all 20,000.
+- **Concurrent writes failed with `database is locked` instead of waiting.**
+  `busy_timeout` and `synchronous` are per-connection settings, but `Open` set
+  them with one `db.Exec`, so only the first pooled connection got them; every
+  connection opened later had `busy_timeout=0` (and `synchronous=FULL`). Under
+  concurrent ingest (several exporters, or one exporter's parallel requests)
+  most batches returned `SQLITE_BUSY`, and retention passes overlapping ingest
+  could fail the same way. The driver now applies the pragmas to every
+  connection it opens (the DSN is built internally, after `-db-path`
+  validation, so operator input still can't reconfigure the engine). Regression
+  test: 6 concurrent writers plus the sweeper, where most of the 90 batches used
+  to fail.
+- **`-db-path` validation checked the raw path but used the cleaned one.** On
+  Unix, `filepath.Clean` turns `./file::memory:` into `file::memory:` (a URI the
+  driver reinterprets as a private in-memory database per connection) and
+  `./:memory:` into `:memory:`. Both checks now also run on the cleaned path.
+- **Retention no longer scans whole tables.** `spans.start_ns` and
+  `metrics.time_ns` had no index, so age retention scanned the table and every
+  1,000-row size-eviction batch scanned and sorted it (roughly quadratic in table
+  size).
+
+### Changed
+
+- **Retention gives disk space back.** New database files are created with
+  SQLite incremental auto-vacuum, and each retention pass that deletes rows
+  returns the freed pages, so the file shrinks. Existing files keep their current
+  mode (a one-off `VACUUM` while otelstore is stopped converts them); their freed
+  pages are reused by later ingest, so they stop growing but don't shrink.
+  Each pass also truncates the WAL file, which SQLite otherwise never shrinks;
+  previously it kept roughly the bytes the DELETE had touched. The truncation is
+  opportunistic (no busy wait): with a reader open, e.g. a DuckDB attach
+  mid-query, it is skipped until the next pass instead of holding the write lock
+  and stalling ingest.
+- **Composite indexes for every hot query.** The single-column span and log
+  `trace_id` / `run_id` / `job_id`, log `event_name` and metric `name` indexes
+  are replaced by `(key, start_ns)` / `(key, time_ns)` composites (no query
+  reads metrics by `run_id`/`job_id`, so those two stay as they were), so lookups return rows in
+  order without a temp sort. On an existing database the first start builds the
+  new indexes and drops the superseded ones, a one-off cost proportional to table
+  size. A test now asserts every hot query and retention path is index-served
+  without a sort.
+- **Dependencies.** `modernc.org/sqlite` 1.55.0 → 1.64.0, `google.golang.org/grpc`
+  1.83.0 → 1.85.0, `go.opentelemetry.io/otel` (+ `sdk`, `trace`, `otlptracehttp`)
+  1.44.0 → 1.47.0, `github.com/modelcontextprotocol/go-sdk` 1.7.0 → 1.9.0,
+  `go.opentelemetry.io/proto/otlp` 1.11.0 → 1.11.1, plus `golang.org/x/*` and
+  transitive updates. `modernc.org/libc` / `memory` are pinned to exactly the
+  versions sqlite 1.64.0 requires (v1.80.1 / v1.12.1), and Dependabot now leaves
+  them to be bumped with sqlite. Rust `emit`: `opentelemetry` / `opentelemetry_sdk`
+  0.32 → 0.33.
+
+### Docs
+
+- **Ad-hoc analytics with DuckDB.** `docs/usage.md` shows how to point DuckDB's
+  `sqlite` extension at the otelstore database for aggregations and Parquet
+  export, without adding DuckDB (which needs CGO) to the binary.
+- README points at the DuckDB recipe from its Querying section.
+- `CONTRIBUTING.md` no longer describes a `go.work` workspace (the repo has been a
+  single module since `emit/go` was folded in); it now covers the e2e tests,
+  bumping dependencies (including the modernc libc pin), and the store's index
+  and size rules.
+
 ## [v0.2.0] — 2026-08-08
 
 First release since `v0.1.4` (2026-07-21), covering nine commits. Headlines:

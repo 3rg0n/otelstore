@@ -170,7 +170,11 @@ curl "localhost:4319/readyz"
 
 Retention has two independent FIFO strategies, usable together: `-retention`
 drops data past an age window (e.g. keep 180 days), and `-max-size` evicts the
-oldest rows once the database exceeds a byte cap.
+oldest rows once the data in the database exceeds a byte cap.
+
+For aggregations or Parquet export, attach the database read-only from DuckDB
+while otelstore runs (`ATTACH 'telemetry.db' AS otel (TYPE sqlite, READ_ONLY)`).
+See [docs/usage.md](docs/usage.md#ad-hoc-analytics-with-duckdb).
 
 MCP (`:4320`) exposes tools `query_job`, `query_run`, and `get_trace` so an agent
 can read its own telemetry and self-remediate. See the OpenAPI schema in
@@ -194,8 +198,8 @@ Terminate TLS at Traefik (or any proxy), route to otelstore, and set
 go build -o otelstore ./cmd/otelstore      # CGO_ENABLED=0 works — static binary
 ```
 
-The repo is a Go workspace (`go.work`) that also contains `emit/` — small
-Go/Rust helper libraries for producing conformant OTLP spans. Cross-platform
+The repo is a single Go module; `emit/` (Go) and `emit/rust` are small helper
+libraries for producing conformant OTLP spans. Cross-platform
 release binaries:
 
 ```sh

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -62,11 +63,20 @@ func validateDBPath(path string) (string, error) {
 	// The driver treats a "file:" prefix as a URI; anything with a scheme-like
 	// prefix or an embedded query string is rejected rather than silently
 	// reinterpreted.
-	lower := strings.ToLower(path)
-	if strings.HasPrefix(lower, "file:") || strings.Contains(path, "?") {
+	//
+	// Both checks run on the raw input and on the cleaned path that is actually
+	// handed to the driver: on Unix, filepath.Clean turns "./file::memory:" into
+	// "file::memory:", and "./:memory:" into ":memory:", either of which the
+	// driver would reinterpret (the first as a URI opening a private in-memory
+	// database per pooled connection, unpinned).
+	cleaned := filepath.Clean(path)
+	if strings.Contains(path, "?") ||
+		strings.HasPrefix(strings.ToLower(path), "file:") ||
+		strings.HasPrefix(strings.ToLower(cleaned), "file:") ||
+		cleaned == MemoryPath {
 		return "", ErrDBPathURI
 	}
-	return filepath.Clean(path), nil
+	return cleaned, nil
 }
 
 // Open opens or creates a SQLite database at the given path.
@@ -78,7 +88,13 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", path)
+	if path != MemoryPath {
+		if err := bootstrapFile(path); err != nil {
+			return nil, err
+		}
+	}
+
+	db, err := sql.Open("sqlite", dsnFor(path))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
@@ -103,24 +119,63 @@ func Open(path string) (*Store, error) {
 		db.SetMaxOpenConns(1)
 	}
 
-	// WAL + NORMAL sync: concurrent read while ingesting, and far fewer fsyncs
-	// than the default. Batches are still transaction-wrapped in Insert*.
-	if path != MemoryPath {
-		for _, pragma := range []string{
-			"PRAGMA journal_mode=WAL",
-			"PRAGMA synchronous=NORMAL",
-			"PRAGMA busy_timeout=5000",
-		} {
-			if _, err := db.Exec(pragma); err != nil {
-				if closeErr := db.Close(); closeErr != nil {
-					_ = closeErr
-				}
-				return nil, fmt.Errorf("failed to set %q: %w", pragma, err)
-			}
-		}
-	}
-
 	return &Store{db: db}, nil
+}
+
+// connPragmas are applied by the driver to every connection it opens, not
+// once on whichever pooled connection happens to run an Exec: busy_timeout and
+// synchronous are per-connection settings, and setting them with db.Exec left
+// every later pooled connection with busy_timeout=0, so concurrent ingest and
+// retention failed at once with SQLITE_BUSY instead of waiting.
+//
+//   - busy_timeout: wait up to 5 s for a competing writer.
+//   - journal_mode=WAL + synchronous=NORMAL: concurrent reads while ingesting,
+//     and far fewer fsyncs. Batches are still transaction-wrapped in Insert*.
+//
+// Only settings that are cheap to repeat belong here. auto_vacuum does not:
+// setting it compiles to a write transaction, so on every new pooled
+// connection even a read-only query would queue behind writers (see
+// bootstrapFile).
+const connPragmas = "?_pragma=busy_timeout(5000)" +
+	"&_pragma=journal_mode(WAL)" +
+	"&_pragma=synchronous(NORMAL)"
+
+// bootstrapPragmas run once per Open, on a throwaway connection, before the
+// pool exists. auto_vacuum=INCREMENTAL lets retention hand freed pages back to
+// the OS (see reclaim), but SQLite only honours it before page 1 is written —
+// switching to WAL or creating the first table locks the mode in — so it must
+// precede journal_mode on the very first connection to a new file (the driver
+// applies auto_vacuum before journal_mode). On an existing file it is a no-op:
+// the file keeps its mode (a one-off VACUUM converts it) and reuses freed
+// pages in place.
+const bootstrapPragmas = "?_pragma=busy_timeout(5000)" +
+	"&_pragma=auto_vacuum(INCREMENTAL)" +
+	"&_pragma=journal_mode(WAL)"
+
+// dsnFor builds the driver DSN for a path that validateDBPath has already
+// accepted. That validation rejects any "?" and any "file:" prefix (raw or
+// cleaned), so the only query string the driver ever sees is connPragmas, a
+// constant — operator input still cannot reconfigure the engine. :memory: gets
+// no pragmas (WAL doesn't apply, and its pool is pinned to one connection).
+func dsnFor(path string) string {
+	if path == MemoryPath {
+		return path
+	}
+	return path + connPragmas
+}
+
+// bootstrapFile creates (or opens) the database file once with
+// bootstrapPragmas so a new file is born with incremental auto-vacuum and WAL.
+func bootstrapFile(path string) error {
+	db, err := sql.Open("sqlite", path+bootstrapPragmas)
+	if err != nil {
+		return fmt.Errorf("failed to open database: %w", err)
+	}
+	defer db.Close()
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("failed to initialise database: %w", err)
+	}
+	return nil
 }
 
 // InitSchema creates the spans and logs tables.
@@ -142,9 +197,10 @@ func (s *Store) InitSchema(ctx context.Context) error {
 		events TEXT,
 		PRIMARY KEY (trace_id, span_id)
 	);
-	CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id);
-	CREATE INDEX IF NOT EXISTS idx_spans_run_id ON spans(run_id);
-	CREATE INDEX IF NOT EXISTS idx_spans_job_id ON spans(job_id);
+	CREATE INDEX IF NOT EXISTS idx_spans_trace_start ON spans(trace_id, start_ns);
+	CREATE INDEX IF NOT EXISTS idx_spans_run_start ON spans(run_id, start_ns);
+	CREATE INDEX IF NOT EXISTS idx_spans_job_start ON spans(job_id, start_ns);
+	CREATE INDEX IF NOT EXISTS idx_spans_start_ns ON spans(start_ns);
 	`
 
 	logsSchema := `
@@ -160,10 +216,10 @@ func (s *Store) InitSchema(ctx context.Context) error {
 		event_name TEXT,
 		attributes TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_logs_run_id ON logs(run_id);
-	CREATE INDEX IF NOT EXISTS idx_logs_job_id ON logs(job_id);
-	CREATE INDEX IF NOT EXISTS idx_logs_trace_id ON logs(trace_id);
-	CREATE INDEX IF NOT EXISTS idx_logs_event_name ON logs(event_name);
+	CREATE INDEX IF NOT EXISTS idx_logs_run_time ON logs(run_id, time_ns);
+	CREATE INDEX IF NOT EXISTS idx_logs_job_time ON logs(job_id, time_ns);
+	CREATE INDEX IF NOT EXISTS idx_logs_trace_time ON logs(trace_id, time_ns);
+	CREATE INDEX IF NOT EXISTS idx_logs_event_time ON logs(event_name, time_ns);
 	CREATE INDEX IF NOT EXISTS idx_logs_time_ns ON logs(time_ns);
 	`
 
@@ -176,9 +232,24 @@ func (s *Store) InitSchema(ctx context.Context) error {
 		job_id TEXT,
 		attributes TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_metrics_name ON metrics(name);
+	CREATE INDEX IF NOT EXISTS idx_metrics_name_time ON metrics(name, time_ns);
 	CREATE INDEX IF NOT EXISTS idx_metrics_run_id ON metrics(run_id);
 	CREATE INDEX IF NOT EXISTS idx_metrics_job_id ON metrics(job_id);
+	CREATE INDEX IF NOT EXISTS idx_metrics_time_ns ON metrics(time_ns);
+	`
+
+	// Single-column indexes from earlier releases. Each is a strict prefix of
+	// a composite index above (which also serves the ORDER BY without a temp
+	// sort), so keeping them would only cost write amplification and disk.
+	legacyIndexes := `
+	DROP INDEX IF EXISTS idx_spans_trace_id;
+	DROP INDEX IF EXISTS idx_spans_run_id;
+	DROP INDEX IF EXISTS idx_spans_job_id;
+	DROP INDEX IF EXISTS idx_logs_run_id;
+	DROP INDEX IF EXISTS idx_logs_job_id;
+	DROP INDEX IF EXISTS idx_logs_trace_id;
+	DROP INDEX IF EXISTS idx_logs_event_name;
+	DROP INDEX IF EXISTS idx_metrics_name;
 	`
 
 	if _, err := s.db.ExecContext(ctx, spansSchema); err != nil {
@@ -191,6 +262,10 @@ func (s *Store) InitSchema(ctx context.Context) error {
 
 	if _, err := s.db.ExecContext(ctx, metricsSchema); err != nil {
 		return fmt.Errorf("failed to create metrics table: %w", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, legacyIndexes); err != nil {
+		return fmt.Errorf("failed to drop superseded indexes: %w", err)
 	}
 
 	return nil
@@ -944,7 +1019,51 @@ func (s *Store) DeleteBefore(ctx context.Context, cutoffNs int64) (int64, error)
 	}
 	totalDeleted += metricsDeleted
 
+	if totalDeleted > 0 {
+		s.reclaim(ctx)
+	}
 	return totalDeleted, nil
+}
+
+// reclaim returns the space a retention DELETE freed to the filesystem.
+//
+// incremental_vacuum moves pages off the freelist and truncates the database
+// (on files created with auto_vacuum=INCREMENTAL, which is every file Open
+// creates; on older files and :memory: it is a no-op and freed pages are reused
+// in place). In WAL mode both the DELETE and the vacuum are written to the -wal
+// file first, which SQLite never shrinks on its own — without the TRUNCATE
+// checkpoint the WAL kept roughly the bytes just reclaimed, so total disk use
+// went up, not down. Best-effort: retention already deleted the rows, so a
+// failure here (e.g. a long-lived reader blocking the checkpoint) is not fatal
+// and the next pass retries.
+func (s *Store) reclaim(ctx context.Context) {
+	_, _ = s.db.ExecContext(ctx, "PRAGMA incremental_vacuum")
+	s.truncateWAL(ctx)
+}
+
+// truncateWAL checkpoints and truncates the WAL without ever waiting.
+//
+// A TRUNCATE checkpoint takes the writer lock and then waits, through the busy
+// handler, for every open reader to finish. With the pool's 5 s busy_timeout,
+// one long reader (a DuckDB READ_ONLY attach mid-query) stalled all ingest for
+// 5 s on every retention pass, and batches queued behind it could time out.
+// Running it on a connection with busy_timeout=0 makes it opportunistic: it
+// checkpoints what it can and gives up immediately if a reader or writer is in
+// the way; the next pass tries again.
+func (s *Store) truncateWAL(ctx context.Context) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		return
+	}
+	_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+		// Never hand a connection without its busy timeout back to the pool.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
 }
 
 // Ping verifies the database connection is alive (used for readiness checks).
@@ -952,22 +1071,32 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
-// DBSize returns the on-disk size of the database in bytes
-// (page_count * page_size).
+// DBSize returns the bytes the database is actually using:
+// (page_count - freelist_count) * page_size.
+//
+// page_count alone is the file's high-water mark: a DELETE moves pages to the
+// freelist without shrinking it, so a size check on page_count never sees
+// eviction make progress — EnforceMaxSize used to keep deleting until every
+// table was empty. Free pages are reused by later inserts (or truncated away
+// by reclaim), so the in-use figure is the one retention can steer by.
 func (s *Store) DBSize(ctx context.Context) (int64, error) {
-	var pageCount, pageSize int64
+	var pageCount, freePages, pageSize int64
 	if err := s.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
 		return 0, fmt.Errorf("failed to read page_count: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freePages); err != nil {
+		return 0, fmt.Errorf("failed to read freelist_count: %w", err)
 	}
 	if err := s.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
 		return 0, fmt.Errorf("failed to read page_size: %w", err)
 	}
-	return pageCount * pageSize, nil
+	return (pageCount - freePages) * pageSize, nil
 }
 
 // EnforceMaxSize evicts the oldest rows (FIFO by timestamp) across spans, logs,
-// and metrics until the database is under maxBytes, or until nothing is left to
-// delete. Returns the number of rows deleted. maxBytes <= 0 disables the guard.
+// and metrics until the database's in-use size (DBSize) is under maxBytes, or
+// until nothing is left to delete. Returns the number of rows deleted.
+// maxBytes <= 0 disables the guard.
 func (s *Store) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64, error) {
 	if maxBytes <= 0 {
 		return 0, nil
@@ -975,6 +1104,11 @@ func (s *Store) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64, erro
 
 	const batch = 1000 // rows per table per pass — bounded work per iteration
 	var totalDeleted int64
+	defer func() {
+		if totalDeleted > 0 {
+			s.reclaim(ctx)
+		}
+	}()
 
 	for {
 		size, err := s.DBSize(ctx)
@@ -1015,7 +1149,7 @@ func (s *Store) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64, erro
 		// Nothing left to delete but still over cap — checkpoint to reclaim WAL
 		// pages, then stop to avoid an infinite loop.
 		if passDeleted == 0 {
-			_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+			s.truncateWAL(ctx)
 			return totalDeleted, nil
 		}
 	}

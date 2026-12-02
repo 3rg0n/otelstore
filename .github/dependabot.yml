@@ -6,6 +6,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # modernc.org/sqlite is C transpiled against one exact libc/memory release
+      # and downstream modules must pin that same version (cznic/sqlite#177).
+      # Bump these by hand alongside sqlite — see CONTRIBUTING.md.
+      - dependency-name: "modernc.org/libc"
+      - dependency-name: "modernc.org/memory"
 
   # Rust emit helper crate.
   - package-ecosystem: cargo
